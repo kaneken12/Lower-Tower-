@@ -74,10 +74,13 @@ bot.use(async (ctx, next) => {
 const mainMenu = () => new InlineKeyboard()
   .text('📊 Statistiques', 'm:stats').text('🔎 Joueur', 'm:player').row()
   .text('🏦 Prêts', 'm:loans').text('📅 Évents', 'm:events').row()
-  .text('🛒 Boutique', 'm:shop');
+  .text('🛒 Boutique', 'm:shop').text('🎒 Objets', 'm:items').row()
+  .text('💍 Unions', 'm:unions').text('🛡 Modération', 'm:mod').row()
+  .text('⚙️ Paramètres', 'm:settings').text('📜 Audit', 'm:audit').row()
+  .text('👑 Admins', 'm:admins');
 const confirmKb = (key) => new InlineKeyboard().text('✅ Confirmer', `cf:${key}`).text('✖️ Annuler', 'no');
 
-bot.command(['start', 'aide', 'help', 'menu'], (ctx) => ctx.reply('LOWER TOWER — administration. Que veux-tu faire ?', { reply_markup: mainMenu() }));
+bot.command(['start', 'aide', 'help', 'menu'], (ctx) => ctx.reply('LOWER TOWER — administration. Que veux-tu faire ?\n\nCommandes : /stats /joueur /prets /retards /encours /events /boutique /objets /attribuer /unions /moderation /unmute /parametres /audit /admins /annuler', { reply_markup: mainMenu() }));
 bot.command('annuler', (ctx) => { flows.delete(ctx.from.id); return ctx.reply('Opération annulée.'); });
 bot.callbackQuery('no', async (ctx) => { flows.delete(ctx.from.id); await ctx.answerCallbackQuery(); await ctx.editMessageText('Opération annulée.'); });
 
@@ -202,11 +205,17 @@ async function showLoans(ctx) {
   }
 }
 bot.command('prets', showLoans);
-bot.command('retards', async (ctx) => {
+async function listLoans(ctx, onlyLate) {
   const rows = await rpc(S(ctx).sb, 'admin_list_loans', { _status: 'active', _kind: null });
-  const late = rows.filter((l) => new Date(l.due_at) <= new Date());
-  await ctx.reply(late.length ? late.slice(0, 20).map((l) => `${esc(l.borrower_pseudo)} doit ${fmt(l.remaining)} ${cur(l.currency)} (échu le ${dt(l.due_at)})`).join('\n') : 'Aucune dette en retard.');
-});
+  const list = onlyLate ? rows.filter((l) => new Date(l.due_at) <= new Date()) : rows;
+  if (!list.length) return ctx.reply(onlyLate ? 'Aucune dette en retard.' : 'Aucun prêt en cours.');
+  for (const l of list.slice(0, 10)) {
+    const late = new Date(l.due_at) <= new Date();
+    await ctx.reply(`${late ? '🔴' : '🟢'} <b>${esc(l.borrower_pseudo)}</b> doit ${fmt(l.remaining)} ${cur(l.currency)} à ${esc(l.lender_pseudo || 'Bank of Ganimede')}\nÉchéance : ${dt(l.due_at)}`, { ...html, reply_markup: new InlineKeyboard().text('✏️ Corriger', `lj:${l.id}`) });
+  }
+}
+bot.command('retards', (ctx) => listLoans(ctx, true));
+bot.command('encours', (ctx) => listLoans(ctx, false));
 bot.callbackQuery(/^ln:(a|r):(.+)$/, async (ctx) => {
   await ctx.answerCallbackQuery();
   const approve = ctx.match[1] === 'a';
@@ -228,6 +237,7 @@ async function showEvents(ctx) {
     if (e.status !== 'published') kb.text('📣 Publier', `ev:published:${e.id}`);
     if (e.status === 'published') kb.text('📥 Dépublier', `ev:draft:${e.id}`);
     if (e.status !== 'cancelled') kb.text('🚫 Annuler', `ev:cancelled:${e.id}`);
+    if (e.status !== 'published') kb.text('🗑 Supprimer', `evd:${e.id}`);
     await ctx.reply(`<b>${esc(e.title)}</b> [${e.status}]\n${dt(e.starts_at)}${e.location ? ' — ' + esc(e.location) : ''}`, { ...html, reply_markup: kb });
   }
   await ctx.reply('Créer un évent ?', { reply_markup: new InlineKeyboard().text('➕ Nouvel évent', 'evnew') });
@@ -243,11 +253,252 @@ bot.callbackQuery('evnew', async (ctx) => { await ctx.answerCallbackQuery(); set
 // ---------- boutique ----------
 async function showShop(ctx) {
   const rows = await rpc(S(ctx).sb, 'admin_shop_list');
-  const lines = rows.slice(0, 15).map((s) => `${s.status === 'sold' ? '🔴' : s.status === 'withdrawn' ? '⚪' : '🟢'} ${esc(s.name)} — ${fmt(s.price)} ${cur(s.currency)}${s.buyer_pseudo ? ' → ' + esc(s.buyer_pseudo) : ''}`);
-  await ctx.reply(lines.length ? lines.join('\n') : 'Aucun article.', { ...html, reply_markup: new InlineKeyboard().text('➕ Nouvel article', 'shopnew') });
+  if (!rows.length) await ctx.reply('Aucun article.');
+  for (const sh of rows.slice(0, 10)) {
+    const kb = new InlineKeyboard();
+    if (sh.status === 'available') kb.text('🗑 Retirer', `sd:${sh.id}`);
+    await ctx.reply(`${sh.status === 'sold' ? '🔴' : sh.status === 'withdrawn' ? '⚪' : '🟢'} <b>${esc(sh.name)}</b> — ${fmt(sh.price)} ${cur(sh.currency)}${sh.buyer_pseudo ? '\nAcheté par ' + esc(sh.buyer_pseudo) : ''}`, { ...html, reply_markup: kb });
+  }
+  await ctx.reply('Ajouter un article ?', { reply_markup: new InlineKeyboard().text('➕ Nouvel article', 'shopnew') });
 }
 bot.command('boutique', showShop);
 bot.callbackQuery('shopnew', async (ctx) => { await ctx.answerCallbackQuery(); setFlow(ctx.from.id, { type: 'shop_new', step: 'name', data: {} }); await ctx.reply('Nom de l\'article ?'); });
+
+// ================= actions génériques : (valeur) -> motif -> confirmation -> appel serveur =================
+function startAction(ctx, { label, run, needReason = true, reasonMin = 3 }) {
+  setFlow(ctx.from.id, { type: 'act', step: needReason ? 'reason' : 'confirm', data: { label, run, reason: null, reasonMin } });
+  if (needReason) return ctx.reply(reasonMin > 3 ? 'Motif détaillé (obligatoire, 5 caractères minimum) ?' : 'Motif (obligatoire) ?');
+  return ctx.reply(`<b>Confirmer ?</b>\n${esc(label)}`, { ...html, reply_markup: confirmKb('act') });
+}
+function startValueAction(ctx, { prompt, parse, label, run, needReason = true, reasonMin = 3 }) {
+  setFlow(ctx.from.id, { type: 'actv', step: 'value', data: { parse, label, run, needReason, reasonMin } });
+  return ctx.reply(prompt);
+}
+function pickPlayer(ctx, prompt, onPick) {
+  setFlow(ctx.from.id, { type: 'pick', step: 'query', data: { onPick } });
+  return ctx.reply(prompt);
+}
+bot.callbackQuery(/^pk:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const f = getFlow(ctx.from.id);
+  if (!f || f.type !== 'pick') return ctx.reply('Session expirée, recommence.');
+  flows.delete(ctx.from.id);
+  await f.data.onPick(ctx, ctx.match[1]);
+});
+const wantInt = (min, max) => (t) => { const n = Number(String(t).replace(/\s/g, '')); if (!Number.isInteger(n) || n < min || n > max) throw new Error(`Entier de ${min} à ${max} attendu.`); return n; };
+
+// ---------- prêts : correction administrative d'une dette ----------
+bot.callbackQuery(/^lj:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const id = ctx.match[1];
+  return startValueAction(ctx, {
+    prompt: 'Nouveau reste dû (entier ; 0 pour solder la dette) ?', parse: wantInt(0, 1000000000000),
+    label: (v) => `Corriger le reste dû de ce prêt à ${fmt(v)}`, reasonMin: 5,
+    run: async (sb, v, reason) => { await rpc(sb, 'admin_adjust_loan', { _loan_id: id, _new_remaining: v, _reason: reason, _confirm: true }); return 'Prêt corrigé.'; },
+  });
+});
+
+// ---------- évents / boutique : suppression et retrait ----------
+bot.callbackQuery(/^evd:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const id = ctx.match[1];
+  return startAction(ctx, { label: 'Supprimer définitivement cet évent', needReason: false, run: async (sb) => { await rpc(sb, 'admin_delete_event', { _id: id }); return 'Évent supprimé.'; } });
+});
+bot.callbackQuery(/^sd:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const id = ctx.match[1];
+  return startAction(ctx, { label: 'Retirer cet article de la boutique', needReason: false, run: async (sb) => { await rpc(sb, 'admin_withdraw_shop_item', { _id: id }); return 'Article retiré.'; } });
+});
+
+// ---------- unions ----------
+async function showUnions(ctx, status) {
+  const rows = await rpc(S(ctx).sb, 'admin_list_unions', { _status: status || 'active' });
+  if (!rows.length) return ctx.reply('Aucune union.');
+  for (const u of rows.slice(0, 10)) {
+    const kb = new InlineKeyboard();
+    if (u.status === 'active' || u.status === 'dissolving') kb.text('⚖️ Dissocier (administration)', `un:${u.id}`);
+    await ctx.reply(`<b>${esc(u.member_a_pseudo)} ${u.kind === 'marriage' ? '💍' : '🤝'} ${esc(u.member_b_pseudo)}</b>${u.label ? ' — ' + esc(u.label) : ''}\nStatut : ${u.status}\nCompte commun : ${fmt(u.ac)} AC · ${fmt(u.gem)} Gems\nDepuis le ${u.accepted_at ? dt(u.accepted_at) : '—'}`, { ...html, reply_markup: kb });
+  }
+}
+bot.command('unions', (ctx) => showUnions(ctx, ctx.match?.trim() || 'active'));
+bot.callbackQuery(/^un:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const id = ctx.match[1];
+  return startAction(ctx, {
+    label: 'Dissoudre cette union : pénalité sur le compte commun, le reste est partagé à parts égales.',
+    run: async (sb, reason) => { await rpc(sb, 'admin_force_dissolve', { _union_id: id, _reason: reason, _confirm: true }); return 'Union dissoute.'; },
+  });
+});
+
+// ---------- objets des joueurs ----------
+const KIND_FR = { purchase: 'Achat', gift: 'Don', sale: 'Vente', destroy: 'Destruction', admin_grant: 'Attribution', admin_remove: 'Retrait' };
+async function showItems(ctx, q) {
+  const rows = await rpc(S(ctx).sb, 'admin_list_items', { _search: q || null, _status: null, _limit: 8, _offset: 0 });
+  if (!rows.length) return ctx.reply('Aucun objet trouvé.');
+  for (const i of rows) {
+    const kb = new InlineKeyboard().text('🧾 Historique', `ih:${i.id}`);
+    if (i.status !== 'destroyed') kb.text('🗑 Retirer', `ir:${i.id}`);
+    await ctx.reply(`<b>${esc(i.name)}</b> [${i.status}]\nPropriétaire : ${esc(i.owner_pseudo)}${i.from_shop ? ' · Boutique' : ''}\nAcquis le ${dt(i.acquired_at)}`, { ...html, reply_markup: kb });
+  }
+}
+bot.command('objets', (ctx) => {
+  const q = ctx.match?.trim();
+  if (q) return showItems(ctx, q);
+  setFlow(ctx.from.id, { type: 'isearch' });
+  return ctx.reply('Nom d\'objet ou pseudo du propriétaire ? (« - » pour les derniers objets)');
+});
+bot.callbackQuery(/^ih:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const rows = await rpc(S(ctx).sb, 'item_history', { _item_id: ctx.match[1] });
+  if (!rows.length) return ctx.reply('Aucun historique.');
+  await ctx.reply(rows.map((r) => `${dt(r.created_at)} · ${KIND_FR[r.kind] || esc(r.kind)} · ${esc(r.from_pseudo || '—')} → ${esc(r.to_pseudo || '—')}${r.price ? ' · ' + fmt(r.price) + ' ' + cur(r.currency) : ''}`).join('\n'), html);
+});
+bot.callbackQuery(/^ir:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const id = ctx.match[1];
+  return startAction(ctx, { label: 'Retirer cet objet des possessions de son propriétaire (il est détruit)', run: async (sb, reason) => { await rpc(sb, 'admin_remove_item', { _item_id: id, _reason: reason }); return 'Objet retiré.'; } });
+});
+bot.command('attribuer', (ctx) => pickPlayer(ctx, 'Joueur à qui attribuer un objet (nom, pseudo ou numéro) ?', (c, uid) => startValueAction(c, {
+  prompt: 'Nom de l\'objet, et sa description après « | » (exemple : Épée | lame runique) ?',
+  parse: (t) => { const [n, ...d] = t.split('|'); const name = n.trim(); if (!name || name.length > 80) throw new Error('Nom invalide (1 à 80 caractères).'); return { name, desc: d.join('|').trim() }; },
+  label: (v) => `Attribuer « ${v.name} » à ce joueur`,
+  run: async (sb, v, reason) => { await rpc(sb, 'admin_grant_item', { _user_id: uid, _name: v.name, _description: v.desc, _image_path: null, _reason: reason }); return 'Objet attribué.'; },
+})));
+
+// ---------- modération du chat ----------
+async function showReports(ctx) {
+  const rows = await rpc(S(ctx).sb, 'list_chat_reports', { _status: 'open' });
+  if (!rows.length) return ctx.reply('Aucun signalement ouvert.');
+  for (const r of rows.slice(0, 8)) {
+    const kb = new InlineKeyboard().text('🗑 Supprimer le message', `mr:d:${r.message_id}`).row()
+      .text('🔇 Silence', `mr:m:${r.author_id}`).text('✔️ Traité', `mr:a:${r.id}`).text('🙈 Sans suite', `mr:x:${r.id}`);
+    await ctx.reply(`<b>${esc(r.author_pseudo)}</b> signalé par ${esc(r.reporter_pseudo)}\nMotif : ${esc(r.reason)}\n« ${esc((r.message_body || '(supprimé)').slice(0, 300))} »\n${dt(r.created_at)}`, { ...html, reply_markup: kb });
+  }
+}
+bot.command('moderation', showReports);
+bot.callbackQuery(/^mr:(d|m|a|x):(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const [, act, id] = ctx.match;
+  if (act === 'd') return startAction(ctx, { label: 'Supprimer ce message du Public Chat', run: async (sb, reason) => { await rpc(sb, 'moderate_delete_message', { _message_id: id, _reason: reason }); return 'Message supprimé.'; } });
+  if (act === 'm') return ctx.reply('Durée du silence ?', { reply_markup: new InlineKeyboard().text('10 min', `mu:10:${id}`).text('1 h', `mu:60:${id}`).row().text('24 h', `mu:1440:${id}`).text('7 jours', `mu:10080:${id}`) });
+  const status = act === 'a' ? 'actioned' : 'dismissed';
+  return startAction(ctx, { label: act === 'a' ? 'Marquer ce signalement comme traité' : 'Classer ce signalement sans suite', needReason: false, run: async (sb) => { await rpc(sb, 'resolve_chat_report', { _report_id: id, _status: status }); return 'Signalement classé.'; } });
+});
+bot.callbackQuery(/^mu:(\d+):(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const minutes = Number(ctx.match[1]); const uid = ctx.match[2];
+  return startAction(ctx, { label: `Réduire ce joueur au silence pendant ${minutes} minutes`, run: async (sb, reason) => { await rpc(sb, 'mute_chat_user', { _user_id: uid, _minutes: minutes, _reason: reason }); return 'Joueur réduit au silence.'; } });
+});
+bot.command('unmute', (ctx) => pickPlayer(ctx, 'Joueur dont lever le silence (nom, pseudo ou numéro) ?', (c, uid) => startAction(c, {
+  label: 'Lever le silence de ce joueur', needReason: false, run: async (sb) => { await rpc(sb, 'unmute_chat_user', { _user_id: uid }); return 'Silence levé.'; },
+})));
+
+// ---------- paramètres du site ----------
+const SETTINGS = {
+  synopsis: { label: 'Synopsis', type: 'text', max: 4000 },
+  whatsapp_link: { label: 'Lien WhatsApp (https)', type: 'text', max: 300 },
+  initial_balance_ac: { label: 'Solde de départ (AC)', type: 'int', min: 0, max: 1000000000 },
+  initial_balance_gem: { label: 'Solde de départ (Gems)', type: 'int', min: 0, max: 1000000000 },
+  bank_loan_ceiling_pct: { label: 'Plafond Ask Loan (% du solde)', type: 'int', min: 0, max: 200 },
+  bank_loan_base_ceiling_ac: { label: 'Plafond Ask Loan minimal (AC)', type: 'int', min: 0, max: 1000000000 },
+  bank_loan_max_days: { label: 'Délai maximal Ask Loan (jours)', type: 'int', min: 1, max: 365 },
+  union_dissolution_penalty_pct: { label: 'Pénalité de dissociation (%)', type: 'int', min: 0, max: 100 },
+  gem_to_ac_rate: { label: 'Taux : 1 Gem = … AC', type: 'int', min: 1, max: 1000000 },
+  public_possessions: { label: 'Possessions visibles sur les profils', type: 'bool' },
+  shop_beneficiary_id: { label: 'Compte qui reçoit l\'argent de la boutique', type: 'player' },
+};
+async function showSettings(ctx) {
+  const rows = await rpc(S(ctx).sb, 'admin_get_settings');
+  const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  const kb = new InlineKeyboard();
+  const lines = Object.entries(SETTINGS).map(([k, d]) => {
+    const v = map[k];
+    const shown = v === undefined || v === null ? '—' : typeof v === 'string' ? (v.length > 40 ? v.slice(0, 40) + '…' : v) : String(v);
+    kb.text(d.label.slice(0, 40), `sk:${k}`).row();
+    return `• ${d.label} : ${esc(shown)}`;
+  });
+  await ctx.reply(`<b>Paramètres</b>\n${lines.join('\n')}`, { ...html, reply_markup: kb });
+}
+bot.command('parametres', showSettings);
+bot.callbackQuery(/^sk:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const key = ctx.match[1]; const d = SETTINGS[key];
+  if (!d) return ctx.reply('Paramètre inconnu.');
+  const save = (value) => ({ label: `Enregistrer « ${d.label} »`, needReason: false, run: async (sb) => { await rpc(sb, 'admin_set_setting', { _key: key, _value: value }); return 'Paramètre enregistré.'; } });
+  if (d.type === 'bool') return ctx.reply(`${d.label} ?`, { reply_markup: new InlineKeyboard().text('Oui', `sb:${key}:1`).text('Non', `sb:${key}:0`) });
+  if (d.type === 'player') return pickPlayer(ctx, 'Quel joueur reçoit l\'argent de la boutique (nom, pseudo ou numéro) ?', (c, uid) => startAction(c, save(uid)));
+  return startValueAction(ctx, {
+    prompt: `Nouvelle valeur pour « ${d.label} » ?`, needReason: false,
+    parse: (t) => { if (d.type === 'int') return wantInt(d.min, d.max)(t); if (t.length > d.max) throw new Error(`Texte trop long (${d.max} caractères maximum).`); return t; },
+    label: (v) => `Enregistrer « ${d.label} » : ${String(v).slice(0, 80)}`,
+    run: async (sb, v) => { await rpc(sb, 'admin_set_setting', { _key: key, _value: v }); return 'Paramètre enregistré.'; },
+  });
+});
+bot.callbackQuery(/^sb:([a-z_]+):(0|1)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const key = ctx.match[1]; const value = ctx.match[2] === '1';
+  if (!SETTINGS[key] || SETTINGS[key].type !== 'bool') return ctx.reply('Paramètre inconnu.');
+  return startAction(ctx, { label: `${SETTINGS[key].label} : ${value ? 'oui' : 'non'}`, needReason: false, run: async (sb) => { await rpc(sb, 'admin_set_setting', { _key: key, _value: value }); return 'Paramètre enregistré.'; } });
+});
+
+// ---------- journal d'audit ----------
+bot.command('audit', async (ctx) => {
+  const action = ctx.match?.trim() || null;
+  const rows = await rpc(S(ctx).sb, 'admin_audit_log', { _action: action, _before: null, _limit: 10 });
+  if (!rows.length) return ctx.reply('Aucune entrée.');
+  await ctx.reply(rows.map((r) => `${dt(r.created_at)} · ${esc(r.actor_pseudo || 'Système')} · <b>${esc(r.action)}</b>${r.details ? '\n<code>' + esc(JSON.stringify(r.details).slice(0, 160)) + '</code>' : ''}`).join('\n\n'), html);
+});
+
+// ---------- administrateurs et permissions (OWNER) ----------
+const PERMS = [['adjust_balances', 'Soldes'], ['manage_loans', 'Prêts'], ['manage_unions', 'Unions'], ['manage_shop', 'Boutique'], ['manage_items', 'Objets'],
+  ['manage_events', 'Évents'], ['moderate_chat', 'Chat'], ['read_private_messages', 'Msg privés'], ['manage_players', 'Joueurs'], ['manage_sheets', 'Fiches'],
+  ['manage_settings', 'Paramètres'], ['view_stats', 'Stats'], ['view_audit', 'Audit']];
+const permsKb = (set) => { const kb = new InlineKeyboard(); PERMS.forEach(([k, l], i) => { kb.text(`${set.has(k) ? '✅' : '⬜'} ${l}`, `pt:${i}`); if (i % 2) kb.row(); }); return kb.row().text('💾 Enregistrer', 'ps').text('✖️ Annuler', 'no'); };
+async function showAdmins(ctx) {
+  const rows = await rpc(S(ctx).sb, 'admin_list_admins');
+  const kb = new InlineKeyboard();
+  const lines = rows.map((a) => { kb.text(`🔐 ${a.pseudo}`, `ap:${a.user_id}`).text('❌ Retirer', `ar:${a.user_id}`).row(); return `• ${esc(a.pseudo)} — ${a.permissions.length} permission(s)`; });
+  kb.text('➕ Nommer un administrateur', 'an');
+  await ctx.reply(`<b>Administrateurs</b>\n${lines.join('\n') || 'Aucun administrateur.'}`, { ...html, reply_markup: kb });
+}
+bot.command('admins', showAdmins);
+bot.callbackQuery('an', async (ctx) => {
+  await ctx.answerCallbackQuery();
+  return pickPlayer(ctx, 'Joueur à nommer administrateur (nom, pseudo ou numéro) ?', (c, uid) => startAction(c, {
+    label: 'Nommer ce joueur ADMIN (aucune permission au départ)', needReason: false, run: async (sb) => { await rpc(sb, 'admin_set_role', { _user_id: uid, _make_admin: true }); return 'Administrateur nommé.'; },
+  }));
+});
+bot.callbackQuery(/^ar:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const id = ctx.match[1];
+  return startAction(ctx, { label: 'Retirer le rôle ADMIN et toutes ses permissions', needReason: false, run: async (sb) => { await rpc(sb, 'admin_set_role', { _user_id: id, _make_admin: false }); return 'Rôle retiré.'; } });
+});
+bot.callbackQuery(/^ap:(.+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const rows = await rpc(S(ctx).sb, 'admin_list_admins');
+  const a = rows.find((r) => r.user_id === ctx.match[1]);
+  if (!a) return ctx.reply('Administrateur introuvable.');
+  const set = new Set(a.permissions);
+  setFlow(ctx.from.id, { type: 'perms', step: 'edit', data: { uid: a.user_id, set } });
+  await ctx.reply(`Permissions de ${a.pseudo} :`, { reply_markup: permsKb(set) });
+});
+bot.callbackQuery(/^pt:(\d+)$/, async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const f = getFlow(ctx.from.id);
+  if (!f || f.type !== 'perms') return ctx.reply('Session expirée, recommence.');
+  const k = PERMS[Number(ctx.match[1])]?.[0];
+  if (!k) return;
+  if (f.data.set.has(k)) f.data.set.delete(k); else f.data.set.add(k);
+  setFlow(ctx.from.id, f);
+  await ctx.editMessageReplyMarkup({ reply_markup: permsKb(f.data.set) });
+});
+bot.callbackQuery('ps', async (ctx) => {
+  await ctx.answerCallbackQuery();
+  const f = getFlow(ctx.from.id);
+  if (!f || f.type !== 'perms') return ctx.reply('Session expirée, recommence.');
+  const perms = [...f.data.set]; const uid = f.data.uid;
+  return startAction(ctx, { label: `Enregistrer ${perms.length} permission(s)`, needReason: false, run: async (sb) => { await rpc(sb, 'admin_set_permissions', { _user_id: uid, _permissions: perms }); return 'Permissions enregistrées.'; } });
+});
 
 // ---------- menu principal ----------
 bot.callbackQuery(/^m:(.+)$/, async (ctx) => {
@@ -258,6 +509,12 @@ bot.callbackQuery(/^m:(.+)$/, async (ctx) => {
   if (k === 'loans') return showLoans(ctx);
   if (k === 'events') return showEvents(ctx);
   if (k === 'shop') return showShop(ctx);
+  if (k === 'items') { setFlow(ctx.from.id, { type: 'isearch' }); return ctx.reply('Nom d\'objet ou pseudo du propriétaire ? (« - » pour les derniers objets)'); }
+  if (k === 'unions') return showUnions(ctx, 'active');
+  if (k === 'mod') return showReports(ctx);
+  if (k === 'settings') return showSettings(ctx);
+  if (k === 'audit') return ctx.reply('Utilise /audit, ou /audit suivi d\'une action (exemple : /audit balance.debit).');
+  if (k === 'admins') return showAdmins(ctx);
 });
 
 // ---------- confirmations finales ----------
@@ -314,6 +571,10 @@ bot.callbackQuery(/^cf:(.+)$/, async (ctx) => {
     setTimeout(() => ctx.api.deleteMessage(m.chat.id, m.message_id).catch(() => {}), 90000);
     return;
   }
+  if (key === 'act' && f.type === 'act') {
+    const out = await f.data.run(sb, f.data.reason);
+    return ctx.editMessageText(`✅ ${out || 'Opération effectuée.'}`);
+  }
   return ctx.reply('Confirmation inattendue.');
 });
 
@@ -329,6 +590,24 @@ bot.on('message:text', async (ctx) => {
   const f = getFlow(ctx.from.id);
   const t = ctx.message.text.trim();
   if (!f) return ctx.reply('Utilise /menu pour commencer.');
+  if (f.type === 'pick') {
+    const rows = await rpc(S(ctx).sb, 'admin_list_players', { _search: t, _status: null, _limit: 8, _offset: 0 });
+    if (!rows.length) return ctx.reply('Aucun joueur trouvé. Réessaie (nom, pseudo ou numéro).');
+    const kb = new InlineKeyboard();
+    rows.forEach((pl) => kb.text(`${pl.pseudo} (${pl.display_name})`.slice(0, 60), `pk:${pl.id}`).row());
+    return ctx.reply('Choisis le joueur :', { reply_markup: kb });
+  }
+  if (f.type === 'isearch') { flows.delete(ctx.from.id); return showItems(ctx, t === '-' ? null : t); }
+  if (f.type === 'actv' && f.step === 'value') {
+    let v;
+    try { v = f.data.parse(t); } catch (e) { return ctx.reply(`⚠️ ${e.message}`); }
+    return startAction(ctx, { label: f.data.label(v), run: (sb, reason) => f.data.run(sb, v, reason), needReason: f.data.needReason, reasonMin: f.data.reasonMin });
+  }
+  if (f.type === 'act' && f.step === 'reason') {
+    if (t.length < f.data.reasonMin) return ctx.reply('Motif trop court.');
+    f.data.reason = t; f.step = 'confirm'; setFlow(ctx.from.id, f);
+    return ctx.reply(`<b>Confirmer ?</b>\n${esc(f.data.label)}\nMotif : ${esc(t)}`, { ...html, reply_markup: confirmKb('act') });
+  }
   if (f.type === 'search') { flows.delete(ctx.from.id); return searchPlayers(ctx, t); }
   if (f.type === 'bal') {
     if (f.step === 'amount') { const n = parseInt0(t); if (!n) return ctx.reply('Montant invalide : entre un nombre entier positif.'); f.data.amount = n; f.step = 'reason'; setFlow(ctx.from.id, f); return ctx.reply('Motif (obligatoire) ?'); }
@@ -420,6 +699,14 @@ for (const entry of ADMINS) {
   try { await login(entry); console.log(`Administrateur Telegram ${entry.telegram_id} connecté.`); } catch (e) { console.error(e.message); }
 }
 if (!sessions.size) { console.error('Aucun administrateur connecté : vérifie ADMINS_JSON.'); process.exit(1); }
+bot.api.setMyCommands([
+  { command: 'menu', description: 'Menu principal' }, { command: 'stats', description: 'Statistiques' }, { command: 'joueur', description: 'Chercher un joueur' },
+  { command: 'prets', description: 'Demandes Ask Loan' }, { command: 'retards', description: 'Dettes en retard' }, { command: 'encours', description: 'Prêts en cours' },
+  { command: 'events', description: 'Évents' }, { command: 'boutique', description: 'Boutique' }, { command: 'objets', description: 'Objets des joueurs' },
+  { command: 'attribuer', description: 'Attribuer un objet' }, { command: 'unions', description: 'Unions' }, { command: 'moderation', description: 'Signalements du chat' },
+  { command: 'unmute', description: 'Lever un silence' }, { command: 'parametres', description: 'Paramètres du site' }, { command: 'audit', description: "Journal d'audit" },
+  { command: 'admins', description: 'Administrateurs' }, { command: 'annuler', description: 'Annuler' },
+]).catch(() => {});
 setInterval(pollAlerts, POLL_MS);
 process.on('SIGINT', () => process.exit(0));
 bot.start({ onStart: (me) => console.log(`Bot @${me.username} démarré.`) });
